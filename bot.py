@@ -387,6 +387,29 @@ class Trader:
                   file=sys.stderr)
             return None
         order = accepted.get("order", {})
+        # Fills land asynchronously a beat after acceptance; poll the
+        # order until it settles so leg sequencing sees the real fill
+        # (an accepted-but-unfilled long must not be re-bought next
+        # tick, and the short wing waits for a confirmed long fill).
+        order_id = order.get("id") or accepted.get("receipt", {}).get("order_id")
+        for _ in range(15):
+            if order.get("status") in ("filled", "rejected", "cancelled",
+                                       "expired"):
+                break
+            try:
+                if float(order.get("filled_qty") or 0) >= qty - 1e-9:
+                    break
+            except (TypeError, ValueError):
+                break
+            if not order_id:
+                break
+            time.sleep(1.0)
+            try:
+                doc = http_json(f"{self.base}/v1/orders/{order_id}",
+                                api_key=self.key)
+            except RuntimeError:
+                break
+            order = doc.get("order", doc)
         print(f"  {side} {fmt_qty(qty)} {symbol} id={client_id} "
               f"status={order.get('status')} "
               f"filled={order.get('filled_qty')} "
@@ -585,6 +608,15 @@ def tick(dry_run: bool = False) -> int:
             if new_opened >= MAX_NEW_PER_TICK:
                 break
             if underlying in structures:
+                continue
+            orphan = [s for s, p in positions.items()
+                      if float(p.get("qty") or 0) != 0
+                      and (s.startswith(underlying + "_USDC-")
+                           or (OCC_RE.match(s)
+                               and OCC_RE.match(s).group(1) == underlying))]
+            if orphan:
+                print(f"{underlying}: unrecorded position {orphan}; "
+                      "not opening over it", file=sys.stderr)
                 continue
             if state.setdefault("opens", {}).get(underlying, 0) \
                     >= MAX_OPENS_PER_UNDERLYING:
